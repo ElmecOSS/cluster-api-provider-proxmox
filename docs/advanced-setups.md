@@ -285,12 +285,54 @@ over a zone that has room.
 
 **Full order of decision:**
 
-1. Nodes that cannot fit the request are dropped (memory, and CPU when
+1. Nodes that do not report their resources are dropped — see
+   [Nodes that do not answer](#nodes-that-do-not-answer).
+2. Nodes that cannot fit the request are dropped (memory, and CPU when
    `cpuAdjustment > 0`).
-2. If the remaining candidates span several zones, the least loaded zone wins.
-3. Within that set, the highest capacity score wins.
-4. Ties go to the node with the most free memory, then to the one with the
+3. If the remaining candidates span several zones, the least loaded zone wins.
+4. Within that set, the highest capacity score wins.
+5. Ties go to the node with the most free memory, then to the one with the
    fewest placements already in flight.
+
+#### Nodes that do not answer
+
+To score a node the scheduler asks Proxmox for that node's memory and, when
+`cpuAdjustment > 0`, CPU figures; each of the two queries reads the node's
+status and guests. All allowed nodes are asked at once, and each query has 15
+seconds to answer. A node that runs out of time, or whose connection fails, is
+left out of this decision and the VM goes to the best of the nodes that did
+answer; the controller logs which nodes were skipped and why
+(`Skipping Proxmox nodes that did not answer`).
+
+The case this covers is a node whose API is broken while the node itself is
+still listed in the zone: `pveproxy` hung, the host half-fenced. Its VMs may
+well keep running, but a request to `/nodes/<node>/status` never returns.
+Without the skip, that single node would fail the whole decision on every
+retry, and no machine could be placed anywhere in the zone until the node was
+fixed or removed from `nodes`/`allowedNodes`.
+
+Only a node that does not answer is skipped. A node that answers with an
+error, such as a name Proxmox does not know (`hostname lookup failed`) or a
+permission error, still fails the placement, so that a mistyped or removed
+entry in `nodes`/`allowedNodes` is fixed rather than silently routed around.
+
+When nodes were skipped and placement still fails, because none answered or
+the ones that did are too full, the `VirtualMachineProvisioned` condition gets
+reason `NodesUnreachable`, with each skipped node and its error in the message
+(and the capacity error first, if some nodes answered). Unlike
+`VMProvisionFailed`, which a plain capacity failure sets and which stops
+reconciliation, `NodesUnreachable` is retried: the skipped nodes might have had
+room.
+
+A skipped node is skipped for that one decision only: it is asked again the
+next time a VM is placed, and takes VMs again as soon as it answers.
+
+**Limitation:** the skip covers the choice of the target node only. The clone
+itself is sent to the node that holds the template. If that node is the one
+whose API is broken, the clone fails on it even though the scheduler picked a
+healthy target, until that node answers again or the template is moved to
+another node. (A second template with the same tags is not a way out: lookup by
+tags needs exactly one match.)
 
 ## Template lookup based on Proxmox tags
 

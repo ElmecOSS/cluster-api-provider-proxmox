@@ -233,9 +233,11 @@ func ensureVirtualMachine(ctx context.Context, machineScope *scope.MachineScope)
 		// Create the VM.
 		resp, err := createVM(ctx, machineScope)
 		if err != nil {
-			// Only set CloningFailed if createVM didn't already set a terminal
-			// failure reason (e.g. VMProvisionFailed for insufficient resources).
-			if conditions.GetReason(machineScope.ProxmoxMachine, infrav1.ProxmoxMachineVirtualMachineProvisionedCondition) != infrav1.ProxmoxMachineVirtualMachineProvisionedVMProvisionFailedReason {
+			// Only set CloningFailed if createVM didn't already set a more
+			// specific reason: VMProvisionFailed for insufficient resources
+			// (terminal), or NodesUnreachable when nodes did not answer.
+			if reason := conditions.GetReason(machineScope.ProxmoxMachine, infrav1.ProxmoxMachineVirtualMachineProvisionedCondition); reason != infrav1.ProxmoxMachineVirtualMachineProvisionedVMProvisionFailedReason &&
+				reason != infrav1.ProxmoxMachineVirtualMachineProvisionedNodesUnreachableReason {
 				conditions.Set(machineScope.ProxmoxMachine, metav1.Condition{
 					Type:    infrav1.ProxmoxMachineVirtualMachineProvisionedCondition,
 					Status:  metav1.ConditionFalse,
@@ -484,7 +486,19 @@ func createVM(ctx context.Context, scope *scope.MachineScope) (proxmox.VMCloneRe
 		var err error
 		options.Target, err = selectNextNode(ctx, scope)
 		if err != nil {
-			if errors.As(err, &scheduler.InsufficientMemoryError{}) || errors.As(err, &scheduler.InsufficientCPUError{}) {
+			// NodesUnreachableError may wrap a capacity error, so it is
+			// checked first: with nodes skipped the zone is not known to be
+			// full, and the terminal VMProvisionFailed would stop the
+			// machine from ever being retried once they answer again.
+			switch {
+			case errors.As(err, &scheduler.NodesUnreachableError{}):
+				conditions.Set(scope.ProxmoxMachine, metav1.Condition{
+					Type:    infrav1.ProxmoxMachineVirtualMachineProvisionedCondition,
+					Status:  metav1.ConditionFalse,
+					Reason:  infrav1.ProxmoxMachineVirtualMachineProvisionedNodesUnreachableReason,
+					Message: err.Error(),
+				})
+			case errors.As(err, &scheduler.InsufficientMemoryError{}) || errors.As(err, &scheduler.InsufficientCPUError{}):
 				conditions.Set(scope.ProxmoxMachine, metav1.Condition{
 					Type:    infrav1.ProxmoxMachineVirtualMachineProvisionedCondition,
 					Status:  metav1.ConditionFalse,

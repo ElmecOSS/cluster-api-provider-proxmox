@@ -22,6 +22,7 @@ import (
 	"testing"
 
 	lutherproxmox "github.com/luthermonson/go-proxmox"
+	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -137,7 +138,7 @@ func TestEnsureVirtualMachine_CreateVM_FullOptions(t *testing.T) {
 	}
 	response := proxmox.VMCloneResponse{NewID: 123, Task: newTask()}
 	proxmoxClient.EXPECT().CloneVM(context.Background(), 123, expectedOptions).Return(response, nil).Once()
-	proxmoxClient.EXPECT().GetReservableMemoryBytes(context.Background(), "node2", int64(100)).Return(^uint64(0), ^uint64(0), nil).Once()
+	proxmoxClient.EXPECT().GetReservableMemoryBytes(mock.Anything, "node2", int64(100)).Return(^uint64(0), ^uint64(0), nil).Once()
 
 	requeue, err := ensureVirtualMachine(context.Background(), machineScope)
 	require.NoError(t, err)
@@ -193,8 +194,8 @@ func TestEnsureVirtualMachine_CreateVM_FullOptions_TemplateSelector(t *testing.T
 
 	response := proxmox.VMCloneResponse{NewID: 123, Task: newTask()}
 	proxmoxClient.EXPECT().CloneVM(context.Background(), 123, expectedOptions).Return(response, nil).Once()
-	proxmoxClient.EXPECT().GetReservableMemoryBytes(context.Background(), "node1", int64(100)).Return(uint64(0), uint64(0), nil).Once()
-	proxmoxClient.EXPECT().GetReservableMemoryBytes(context.Background(), "node2", int64(100)).Return(^uint64(0), ^uint64(0), nil).Once()
+	proxmoxClient.EXPECT().GetReservableMemoryBytes(mock.Anything, "node1", int64(100)).Return(uint64(0), uint64(0), nil).Once()
+	proxmoxClient.EXPECT().GetReservableMemoryBytes(mock.Anything, "node2", int64(100)).Return(^uint64(0), ^uint64(0), nil).Once()
 
 	requeue, err := ensureVirtualMachine(context.Background(), machineScope)
 	require.NoError(t, err)
@@ -230,7 +231,7 @@ func TestEnsureVirtualMachine_CreateVM_FullOptions_TemplateSelector_VMTemplateNo
 	machineScope.ProxmoxMachine.Spec.Storage = new("storage")
 
 	proxmoxClient.EXPECT().FindVMTemplateByTags(context.Background(), vmTemplateTags, "exact").Return("", -1, goproxmox.ErrTemplateNotFound).Once()
-	proxmoxClient.EXPECT().GetReservableMemoryBytes(context.Background(), "node2", int64(100)).Return(^uint64(0), ^uint64(0), nil).Once()
+	proxmoxClient.EXPECT().GetReservableMemoryBytes(mock.Anything, "node2", int64(100)).Return(^uint64(0), ^uint64(0), nil).Once()
 
 	_, err := createVM(ctx, machineScope)
 
@@ -308,6 +309,33 @@ func TestEnsureVirtualMachine_CreateVM_SelectNode_InsufficientMemory(t *testing.
 	require.False(t, machineScope.InfraCluster.ProxmoxCluster.HasMachine(machineScope.Name(), false))
 	requireConditionIsFalse(t, machineScope.ProxmoxMachine, infrav1.ProxmoxMachineVirtualMachineProvisionedCondition)
 	require.True(t, machineScope.HasFailed())
+}
+
+func TestEnsureVirtualMachine_CreateVM_SelectNode_NodesUnreachable(t *testing.T) {
+	machineScope, _, _ := setupReconcilerTestWithCondition(t, infrav1.ProxmoxMachineVirtualMachineProvisionedCloningReason,
+		func(_ *clusterv1.Machine, infraCluster *infrav1.ProxmoxCluster, _ *infrav1.ProxmoxMachine) {
+			infraCluster.Spec.AllowedNodes = []string{"node1", "node2"}
+		})
+
+	// node2 did not answer and node1 is full: the zone is not known to be
+	// full, so the machine must stay retryable rather than be failed.
+	selectNextNode = func(context.Context, *scope.MachineScope) (string, error) {
+		return "", scheduler.NodesUnreachableError{
+			Allowed: 2,
+			Skipped: []error{fmt.Errorf("node node2: memory query: %w", context.DeadlineExceeded)},
+			Cause:   scheduler.InsufficientMemoryError{},
+		}
+	}
+	t.Cleanup(func() { selectNextNode = scheduler.ScheduleVM })
+
+	_, err := ensureVirtualMachine(context.Background(), machineScope)
+	require.Error(t, err)
+
+	require.False(t, machineScope.InfraCluster.ProxmoxCluster.HasMachine(machineScope.Name(), false))
+	requireConditionIsFalse(t, machineScope.ProxmoxMachine, infrav1.ProxmoxMachineVirtualMachineProvisionedCondition)
+	require.Equal(t, infrav1.ProxmoxMachineVirtualMachineProvisionedNodesUnreachableReason,
+		conditions.GetReason(machineScope.ProxmoxMachine, infrav1.ProxmoxMachineVirtualMachineProvisionedCondition))
+	require.False(t, machineScope.HasFailed(), "unreachable nodes are transient, not a terminal failure")
 }
 
 func TestEnsureVirtualMachine_CreateVM_VMIDRange(t *testing.T) {
@@ -867,8 +895,8 @@ func TestReconcileVM_StateMachine(t *testing.T) {
 	task := newTask()
 
 	// Round 0: no VM exists yet; CloneVM creates one and requeues for the task to complete.
-	proxmoxClient.EXPECT().GetReservableMemoryBytes(context.Background(), "node1", int64(100)).Return(uint64(0), uint64(0), nil).Once()
-	proxmoxClient.EXPECT().GetReservableMemoryBytes(context.Background(), "node2", int64(100)).Return(^uint64(0), ^uint64(0), nil).Once()
+	proxmoxClient.EXPECT().GetReservableMemoryBytes(mock.Anything, "node1", int64(100)).Return(uint64(0), uint64(0), nil).Once()
+	proxmoxClient.EXPECT().GetReservableMemoryBytes(mock.Anything, "node2", int64(100)).Return(^uint64(0), ^uint64(0), nil).Once()
 	proxmoxClient.EXPECT().CloneVM(context.Background(), 123, proxmox.VMCloneRequest{
 		Node:        "node1",
 		Name:        "test",
