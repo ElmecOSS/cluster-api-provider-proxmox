@@ -21,6 +21,7 @@ import (
 	"errors"
 	"testing"
 
+	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
 	corev1 "k8s.io/api/core/v1"
 	clusterv1 "sigs.k8s.io/cluster-api/api/core/v1beta2"
@@ -104,7 +105,7 @@ func TestCreateVM_ZoneTemplateOverride(t *testing.T) {
 	}
 
 	response := proxmox.VMCloneResponse{NewID: 456, Task: newTask()}
-	zoneClient.EXPECT().GetReservableMemoryBytes(ctx, "node1", int64(100)).Return(^uint64(0), ^uint64(0), nil).Once()
+	zoneClient.EXPECT().GetReservableMemoryBytes(mock.Anything, "node1", int64(100)).Return(^uint64(0), ^uint64(0), nil).Once()
 	zoneClient.EXPECT().CloneVM(ctx, 999, expectedOptions).Return(response, nil).Once()
 
 	_, err := createVM(ctx, machineScope)

@@ -18,9 +18,15 @@ package scheduler
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"net"
+	"sync"
+	"syscall"
 	"testing"
+	"time"
 
+	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -278,9 +284,9 @@ func TestScheduleVM(t *testing.T) {
 	})
 	require.NoError(t, err)
 
-	fakeProxmoxClient.EXPECT().GetReservableMemoryBytes(context.Background(), "pve1", int64(100)).Return(miBytes(60), miBytes(100), nil)
-	fakeProxmoxClient.EXPECT().GetReservableMemoryBytes(context.Background(), "pve2", int64(100)).Return(miBytes(20), miBytes(100), nil)
-	fakeProxmoxClient.EXPECT().GetReservableMemoryBytes(context.Background(), "pve3", int64(100)).Return(miBytes(20), miBytes(100), nil)
+	fakeProxmoxClient.EXPECT().GetReservableMemoryBytes(mock.Anything, "pve1", int64(100)).Return(miBytes(60), miBytes(100), nil)
+	fakeProxmoxClient.EXPECT().GetReservableMemoryBytes(mock.Anything, "pve2", int64(100)).Return(miBytes(20), miBytes(100), nil)
+	fakeProxmoxClient.EXPECT().GetReservableMemoryBytes(mock.Anything, "pve3", int64(100)).Return(miBytes(20), miBytes(100), nil)
 
 	node, err := ScheduleVM(context.Background(), machineScope)
 	require.NoError(t, err)
@@ -372,7 +378,7 @@ func TestScheduleVMWithFailureDomainNodes(t *testing.T) {
 	require.NoError(t, machineScope.FailureDomainError())
 
 	// The failure domain restricts placement to pve3: only pve3 may be queried.
-	fakeProxmoxClient.EXPECT().GetReservableMemoryBytes(context.Background(), "pve3", int64(100)).Return(miBytes(60), miBytes(100), nil)
+	fakeProxmoxClient.EXPECT().GetReservableMemoryBytes(mock.Anything, "pve3", int64(100)).Return(miBytes(60), miBytes(100), nil)
 
 	node, err := ScheduleVM(context.Background(), machineScope)
 	require.NoError(t, err)
@@ -439,8 +445,8 @@ func TestScheduleVMIgnoresPlacementsFromOtherZones(t *testing.T) {
 	require.NoError(t, err)
 	require.NoError(t, machineScope.FailureDomainError())
 
-	fakeProxmoxClient.EXPECT().GetReservableMemoryBytes(context.Background(), "pve1", int64(100)).Return(miBytes(60), miBytes(100), nil)
-	fakeProxmoxClient.EXPECT().GetReservableMemoryBytes(context.Background(), "pve2", int64(100)).Return(miBytes(50), miBytes(100), nil)
+	fakeProxmoxClient.EXPECT().GetReservableMemoryBytes(mock.Anything, "pve1", int64(100)).Return(miBytes(60), miBytes(100), nil)
+	fakeProxmoxClient.EXPECT().GetReservableMemoryBytes(mock.Anything, "pve2", int64(100)).Return(miBytes(50), miBytes(100), nil)
 
 	// Within zone-a, pve1 holds no machines and pve2 holds one, so pve1 wins.
 	// Counting the three zone-b placements on pve1 would flip the decision to
@@ -867,7 +873,7 @@ func TestScheduleVMUsesZoneSchedulerHints(t *testing.T) {
 	// the assertion: without the override the client is called with 100 and
 	// the mock fails on an unexpected call.
 	fakeProxmoxClient.EXPECT().
-		GetReservableMemoryBytes(context.Background(), "pve3", int64(250)).
+		GetReservableMemoryBytes(mock.Anything, "pve3", int64(250)).
 		Return(miBytes(60), miBytes(100), nil)
 
 	node, err := ScheduleVM(context.Background(), machineScope)
@@ -1189,4 +1195,280 @@ func TestNodeToZone(t *testing.T) {
 	require.Equal(t, map[string]string{"pve1": "az-1", "pve3": "az-2"}, got,
 		"a node no zone lists is left out, not mapped to itself")
 	require.Nil(t, nodeToZone(nil, []string{"pve1"}), "no zones configured, no map")
+}
+
+// errTimedOut and errRefused are what a node that cannot be reached looks
+// like to the scheduler: the per-query timeout expiring, or the connection
+// failing outright.
+var (
+	errTimedOut = fmt.Errorf("cannot find node with name: %w", context.DeadlineExceeded)
+	errRefused  = &net.OpError{Op: "dial", Net: "tcp", Err: syscall.ECONNREFUSED}
+)
+
+// brokenNodesClient answers like fakeResourceClient except for the nodes it
+// marks as broken: those fail (memErr, cpuErr) or, in hang, block until the
+// caller's context gives up -- the way a node whose pveproxy is stuck behaves.
+type brokenNodesClient struct {
+	fakeResourceClient
+	memErr map[string]error
+	cpuErr map[string]error
+	hang   map[string]bool
+}
+
+func (c brokenNodesClient) GetReservableMemoryBytes(ctx context.Context, nodeName string, adj int64) (uint64, uint64, error) {
+	if c.hang[nodeName] {
+		<-ctx.Done()
+		return 0, 0, fmt.Errorf("cannot find node with name %s: %w", nodeName, ctx.Err())
+	}
+	if err := c.memErr[nodeName]; err != nil {
+		return 0, 0, err
+	}
+	return c.fakeResourceClient.GetReservableMemoryBytes(ctx, nodeName, adj)
+}
+
+func (c brokenNodesClient) GetReservableCPUCores(ctx context.Context, nodeName string, adj int64) (int, int, error) {
+	if err := c.cpuErr[nodeName]; err != nil {
+		return 0, 0, err
+	}
+	return c.fakeResourceClient.GetReservableCPUCores(ctx, nodeName, adj)
+}
+
+func TestSelectNodeSkipsNodeThatFailsMemoryQuery(t *testing.T) {
+	machine := &infrav1.ProxmoxMachine{Spec: infrav1.ProxmoxMachineSpec{MemoryMiB: new(int32(8))}}
+
+	// pve2 would win on memory; its API timing out must hand the VM to the
+	// next best node instead of failing the placement.
+	cl := brokenNodesClient{
+		fakeResourceClient: fakeResourceClient{
+			memory: map[string]uint64{"pve1": miBytes(20), "pve2": miBytes(100), "pve3": miBytes(30)},
+		},
+		memErr: map[string]error{"pve2": errTimedOut},
+	}
+
+	node, err := selectNode(context.Background(), cl, machine, nil, []string{"pve1", "pve2", "pve3"}, nil, &infrav1.SchedulerHints{})
+	require.NoError(t, err)
+	require.Equal(t, "pve3", node)
+}
+
+func TestSelectNodeSkipsNodeThatFailsCPUQuery(t *testing.T) {
+	machine := &infrav1.ProxmoxMachine{Spec: infrav1.ProxmoxMachineSpec{
+		MemoryMiB:  new(int32(8)),
+		NumSockets: new(int32(1)),
+		NumCores:   new(int32(2)),
+	}}
+
+	cl := brokenNodesClient{
+		fakeResourceClient: fakeResourceClient{
+			memory: map[string]uint64{"pve1": miBytes(100), "pve2": miBytes(100)},
+			cpus:   map[string]int{"pve1": 4, "pve2": 64},
+		},
+		cpuErr: map[string]error{"pve2": errRefused},
+	}
+
+	hints := &infrav1.SchedulerHints{CPUAdjustment: new(int64(100)), CPUTolerance: new(int64(0))}
+	node, err := selectNode(context.Background(), cl, machine, nil, []string{"pve1", "pve2"}, nil, hints)
+	require.NoError(t, err)
+	require.Equal(t, "pve1", node)
+}
+
+func TestSelectNodeFailsWhenNoNodeAnswers(t *testing.T) {
+	machine := &infrav1.ProxmoxMachine{Spec: infrav1.ProxmoxMachineSpec{MemoryMiB: new(int32(8))}}
+
+	cl := brokenNodesClient{
+		memErr: map[string]error{
+			"pve1": errRefused,
+			"pve2": errTimedOut,
+		},
+	}
+
+	node, err := selectNode(context.Background(), cl, machine, nil, []string{"pve1", "pve2"}, nil, &infrav1.SchedulerHints{})
+	require.Empty(t, node)
+	var unreachable NodesUnreachableError
+	require.ErrorAs(t, err, &unreachable)
+	require.NoError(t, unreachable.Cause, "no node answered, so there is no capacity verdict")
+	require.Len(t, unreachable.Skipped, 2)
+	require.Contains(t, err.Error(), "2 of 2 allowed node(s) did not answer")
+	require.Contains(t, err.Error(), "node pve1:", "each skipped node is named, whatever the client said")
+	require.Contains(t, err.Error(), "node pve2:")
+}
+
+func TestSelectNodeFailsOnMisconfiguredNode(t *testing.T) {
+	machine := &infrav1.ProxmoxMachine{Spec: infrav1.ProxmoxMachineSpec{MemoryMiB: new(int32(8))}}
+
+	// A node name Proxmox does not know is an answer, not a silence: it
+	// must fail the placement as it did before nodes could be skipped,
+	// rather than quietly take the node out of every decision.
+	for name, nodeErr := range map[string]error{
+		"unknown node":     errors.New("500 hostname lookup 'pve9' failed - failed to get address info for: pve9"),
+		"permission error": errors.New("not authorized to access endpoint"),
+	} {
+		t.Run(name, func(t *testing.T) {
+			cl := brokenNodesClient{
+				fakeResourceClient: fakeResourceClient{memory: map[string]uint64{"pve1": miBytes(100)}},
+				memErr:             map[string]error{"pve9": nodeErr},
+			}
+
+			node, err := selectNode(context.Background(), cl, machine, nil, []string{"pve1", "pve9"}, nil, &infrav1.SchedulerHints{})
+			require.Empty(t, node)
+			require.ErrorIs(t, err, nodeErr)
+			require.NotErrorAs(t, err, &NodesUnreachableError{})
+			require.Contains(t, err.Error(), "node pve9:")
+		})
+	}
+}
+
+func TestSelectNodeReturnsCallerCancellation(t *testing.T) {
+	machine := &infrav1.ProxmoxMachine{Spec: infrav1.ProxmoxMachineSpec{MemoryMiB: new(int32(8))}}
+	cl := brokenNodesClient{
+		fakeResourceClient: fakeResourceClient{memory: map[string]uint64{"pve1": miBytes(100)}},
+		hang:               map[string]bool{"pve2": true},
+	}
+
+	// The reconcile is cancelled while pve2 is still being asked: pve2 did
+	// not fail, it was interrupted, so no decision is made on pve1 alone.
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	node, err := selectNode(ctx, cl, machine, nil, []string{"pve1", "pve2"}, nil, &infrav1.SchedulerHints{})
+	require.Empty(t, node)
+	require.ErrorIs(t, err, context.Canceled)
+}
+
+func TestSelectNodeDoesNotWaitOnAHungNode(t *testing.T) {
+	saved := nodeQueryTimeout
+	nodeQueryTimeout = 50 * time.Millisecond
+	t.Cleanup(func() { nodeQueryTimeout = saved })
+
+	machine := &infrav1.ProxmoxMachine{Spec: infrav1.ProxmoxMachineSpec{MemoryMiB: new(int32(8))}}
+	cl := brokenNodesClient{
+		fakeResourceClient: fakeResourceClient{
+			memory: map[string]uint64{"pve1": miBytes(20), "pve2": miBytes(100)},
+		},
+		hang: map[string]bool{"pve2": true},
+	}
+
+	start := time.Now()
+	node, err := selectNode(context.Background(), cl, machine, nil, []string{"pve1", "pve2"}, nil, &infrav1.SchedulerHints{})
+	require.NoError(t, err)
+	require.Equal(t, "pve1", node)
+	require.Less(t, time.Since(start), 5*time.Second, "a hung node must be cut off by nodeQueryTimeout")
+}
+
+// barrierClient answers only once every node in the decision has been asked:
+// each query waits for all of them to be in flight. Queried one after the
+// other, the first query would wait for the rest until its timeout ran out.
+type barrierClient struct {
+	fakeResourceClient
+	arrive  *sync.WaitGroup
+	allHere chan struct{}
+}
+
+func (c barrierClient) GetReservableMemoryBytes(ctx context.Context, nodeName string, adj int64) (uint64, uint64, error) {
+	c.arrive.Done()
+	select {
+	case <-c.allHere:
+		return c.fakeResourceClient.GetReservableMemoryBytes(ctx, nodeName, adj)
+	case <-ctx.Done():
+		return 0, 0, fmt.Errorf("cannot find node with name %s: %w", nodeName, ctx.Err())
+	}
+}
+
+func TestSelectNodeQueriesNodesConcurrently(t *testing.T) {
+	saved := nodeQueryTimeout
+	nodeQueryTimeout = 2 * time.Second
+	t.Cleanup(func() { nodeQueryTimeout = saved })
+
+	nodes := []string{"pve1", "pve2", "pve3"}
+	var arrive sync.WaitGroup
+	arrive.Add(len(nodes))
+	allHere := make(chan struct{})
+	go func() { arrive.Wait(); close(allHere) }()
+
+	cl := barrierClient{
+		fakeResourceClient: fakeResourceClient{memory: map[string]uint64{"pve1": miBytes(20), "pve2": miBytes(30), "pve3": miBytes(100)}},
+		arrive:             &arrive,
+		allHere:            allHere,
+	}
+
+	// pve3 can only win if every node answered, and every node can only
+	// answer if all three were asked at the same time.
+	machine := &infrav1.ProxmoxMachine{Spec: infrav1.ProxmoxMachineSpec{MemoryMiB: new(int32(8))}}
+	node, err := selectNode(context.Background(), cl, machine, nil, nodes, nil, &infrav1.SchedulerHints{})
+	require.NoError(t, err)
+	require.Equal(t, "pve3", node)
+}
+
+// slowNodeClient takes a fixed time over the memory query and records how
+// much of its budget the CPU query that follows still has.
+type slowNodeClient struct {
+	fakeResourceClient
+	memDelay    time.Duration
+	cpuDeadline *time.Duration
+}
+
+func (c slowNodeClient) GetReservableMemoryBytes(ctx context.Context, nodeName string, adj int64) (uint64, uint64, error) {
+	select {
+	case <-time.After(c.memDelay):
+		return c.fakeResourceClient.GetReservableMemoryBytes(ctx, nodeName, adj)
+	case <-ctx.Done():
+		return 0, 0, ctx.Err()
+	}
+}
+
+func (c slowNodeClient) GetReservableCPUCores(ctx context.Context, nodeName string, adj int64) (int, int, error) {
+	if dl, ok := ctx.Deadline(); ok {
+		*c.cpuDeadline = time.Until(dl)
+	}
+	return c.fakeResourceClient.GetReservableCPUCores(ctx, nodeName, adj)
+}
+
+func TestProbeNodeGivesEachQueryItsOwnTimeout(t *testing.T) {
+	saved := nodeQueryTimeout
+	nodeQueryTimeout = time.Second
+	t.Cleanup(func() { nodeQueryTimeout = saved })
+
+	// A healthy but loaded node spends most of the budget on the memory
+	// query. The CPU query must start with a full budget of its own, not
+	// with what the memory query left over.
+	var cpuBudget time.Duration
+	cl := slowNodeClient{
+		fakeResourceClient: fakeResourceClient{memory: map[string]uint64{"pve1": miBytes(100)}, cpus: map[string]int{"pve1": 8}},
+		memDelay:           600 * time.Millisecond,
+		cpuDeadline:        &cpuBudget,
+	}
+
+	info, err := probeNode(context.Background(), cl, "pve1", 100, 100, true)
+	require.NoError(t, err)
+	require.Equal(t, 8, info.AvailableCPUs)
+	require.Greater(t, cpuBudget, nodeQueryTimeout/2,
+		"the CPU query got %s, the leftover of a shared budget rather than its own", cpuBudget)
+}
+
+func TestSelectNodeInsufficientErrorMentionsSkippedNodes(t *testing.T) {
+	machine := &infrav1.ProxmoxMachine{Spec: infrav1.ProxmoxMachineSpec{MemoryMiB: new(int32(64))}}
+
+	cl := brokenNodesClient{
+		fakeResourceClient: fakeResourceClient{memory: map[string]uint64{"pve1": miBytes(8)}},
+		memErr:             map[string]error{"pve2": errTimedOut},
+	}
+
+	node, err := selectNode(context.Background(), cl, machine, nil, []string{"pve1", "pve2"}, nil, &infrav1.SchedulerHints{})
+	require.Empty(t, node)
+	// Reported as unreachable first, since pve2 might have had room, with
+	// the capacity verdict on the nodes that did answer still reachable.
+	var unreachable NodesUnreachableError
+	require.ErrorAs(t, err, &unreachable)
+	require.ErrorAs(t, err, &InsufficientMemoryError{})
+	require.Contains(t, err.Error(), "1 of 2 allowed node(s) did not answer")
+	require.Contains(t, err.Error(), "node pve2:")
+	require.NotContains(t, err.Error(), "\n", "the message ends up in a condition: keep it on one line")
+}
+
+func TestIsUnreachable(t *testing.T) {
+	require.True(t, isUnreachable(errTimedOut))
+	require.True(t, isUnreachable(errRefused))
+	require.True(t, isUnreachable(fmt.Errorf("wrapped: %w", errRefused)))
+	require.False(t, isUnreachable(errors.New("500 hostname lookup 'pve9' failed")))
+	require.False(t, isUnreachable(context.Canceled))
+	require.False(t, isUnreachable(nil))
 }

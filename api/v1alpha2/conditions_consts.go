@@ -127,6 +127,13 @@ const (
 	// another zone's client.
 	ProxmoxMachineVirtualMachineProvisionedZoneClientUnavailableReason = "ZoneClientUnavailable"
 
+	// ProxmoxMachineVirtualMachineProvisionedNodesUnreachableReason documents a
+	// ProxmoxMachine that could not be placed because some allowed Proxmox nodes
+	// did not answer the scheduler in time, and the nodes that did had no room
+	// (or none answered). Unlike VMProvisionFailed this is not terminal: the
+	// controller retries and asks every node again.
+	ProxmoxMachineVirtualMachineProvisionedNodesUnreachableReason = "NodesUnreachable"
+
 	// ProxmoxMachineVirtualMachineProvisionedVMProvisionFailedReason documents a failure
 	// during virtual machine provisioning.
 	ProxmoxMachineVirtualMachineProvisionedVMProvisionFailedReason = "VMProvisionFailed"

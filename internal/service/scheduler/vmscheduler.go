@@ -23,7 +23,11 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"net"
 	"sort"
+	"strings"
+	"sync"
+	"time"
 
 	"github.com/go-logr/logr"
 	"k8s.io/utils/ptr"
@@ -41,6 +45,16 @@ const (
 	// nodes closer to saturation score disproportionately less than empty nodes.
 	saturationExponent = 2.0
 )
+
+// nodeQueryTimeout bounds each of the two resource queries the scheduler sends
+// to a node (memory, then CPU when CPU scheduling is on). Each query is itself
+// several API calls (node status, VMs, containers), so the budget is per query
+// rather than per node: a loaded but healthy node answering every call in a
+// few seconds still fits, while one whose API hangs (pveproxy stuck, node
+// fenced but still listed) is cut off instead of holding every placement in
+// its zone for as long as the HTTP client is willing to wait.
+// A variable rather than a constant so tests can shorten it.
+var nodeQueryTimeout = 15 * time.Second
 
 // InsufficientMemoryError is used when the scheduler cannot assign a VM to a node because it would
 // exceed the node's memory limit.
@@ -66,6 +80,42 @@ type InsufficientCPUError struct {
 func (err InsufficientCPUError) Error() string {
 	return fmt.Sprintf("cannot reserve %d CPU cores on node %s: %d available cores left",
 		err.requested, err.node, err.available)
+}
+
+// NodesUnreachableError is returned when placement could not be decided
+// because some allowed nodes did not answer in time: either none answered, or
+// the ones that did had no room (Cause then holds the capacity error, and the
+// skipped nodes might have had room). It is transient by nature, unlike a
+// capacity error: the nodes are asked again on the next attempt.
+type NodesUnreachableError struct {
+	// Allowed is the number of nodes the decision was made over.
+	Allowed int
+	// Skipped holds one error per node that did not answer, each naming its node.
+	Skipped []error
+	// Cause is the capacity error from the nodes that did answer, if any did.
+	Cause error
+}
+
+func (err NodesUnreachableError) Error() string {
+	msgs := make([]string, len(err.Skipped))
+	for i, e := range err.Skipped {
+		msgs[i] = e.Error()
+	}
+	skipped := fmt.Sprintf("%d of %d allowed node(s) did not answer: %s",
+		len(err.Skipped), err.Allowed, strings.Join(msgs, "; "))
+	if err.Cause == nil {
+		return skipped
+	}
+	return err.Cause.Error() + "; " + skipped
+}
+
+// Unwrap exposes the capacity error and the per-node errors to errors.Is/As.
+func (err NodesUnreachableError) Unwrap() []error {
+	errs := make([]error, 0, len(err.Skipped)+1)
+	if err.Cause != nil {
+		errs = append(errs, err.Cause)
+	}
+	return append(errs, err.Skipped...)
 }
 
 // ScheduleVM decides which node to a ProxmoxMachine should be scheduled on.
@@ -173,28 +223,25 @@ func selectNode(
 	memEnabled := memoryAdjustment > 0
 	cpuEnabled := cpuAdjustment > 0
 
-	nodes := make([]nodeInfo, len(allowedNodes))
-	for i, nodeName := range allowedNodes {
-		mem, allocMem, err := client.GetReservableMemoryBytes(ctx, nodeName, memoryAdjustment)
-		if err != nil {
-			return "", err
+	// A node that cannot be reached in time is left out rather than allowed
+	// to fail the whole decision: one broken host must not stop placement on
+	// the healthy nodes beside it. Only when no node answers at all is there
+	// nothing to decide on. Any other error points at configuration (a node
+	// name that does not exist, missing permissions) and fails the decision,
+	// so that it is fixed rather than quietly routed around.
+	nodes, unreachable, err := probeNodes(ctx, client, allowedNodes, memoryAdjustment, cpuAdjustment, cpuEnabled)
+	if err != nil {
+		return "", err
+	}
+	if len(unreachable) > 0 {
+		if len(nodes) == 0 {
+			return "", NodesUnreachableError{Allowed: len(allowedNodes), Skipped: unreachable}
 		}
-
-		var cpus, allocCPUs int
-		if cpuEnabled {
-			cpus, allocCPUs, err = client.GetReservableCPUCores(ctx, nodeName, cpuAdjustment)
-			if err != nil {
-				return "", err
-			}
-		}
-
-		nodes[i] = nodeInfo{
-			Name:              nodeName,
-			AvailableMemory:   mem,
-			AllocatableMemory: allocMem,
-			AvailableCPUs:     cpus,
-			AllocatableCPUs:   allocCPUs,
-		}
+		logr.FromContextOrDiscard(ctx).Info("Skipping Proxmox nodes that did not answer",
+			"skipped", len(unreachable),
+			"allowed", len(allowedNodes),
+			"errors", errors.Join(unreachable...).Error(),
+		)
 	}
 
 	requestedMemory := uint64(ptr.Deref(machine.Spec.MemoryMiB, 0)) * 1024 * 1024 // convert to bytes
@@ -289,7 +336,14 @@ func selectNode(
 	}
 
 	if len(candidates) == 0 {
-		return "", buildInsufficientError(nodes, requestedMemory, requestedCPUs)
+		err := buildInsufficientError(nodes, requestedMemory, requestedCPUs)
+		if len(unreachable) > 0 {
+			// The skipped nodes may well have had room: report it as such, or
+			// it reads (and is handled) as "the zone is full" when part of it
+			// is down.
+			err = NodesUnreachableError{Allowed: len(allowedNodes), Skipped: unreachable, Cause: err}
+		}
+		return "", err
 	}
 
 	// Zones are failure domains, so spreading across them outranks picking the
@@ -407,6 +461,118 @@ func reportedUsage(reported float64) float64 {
 	}
 
 	return reported
+}
+
+// probeNodes asks every allowed node for its reservable memory and, when CPU
+// scheduling is on, CPU, all at once. It returns the nodes that answered, in
+// allowedNodes order so that ties keep resolving the same way, and one error
+// per node that could not be reached in time (see isUnreachable).
+//
+// Any other error fails the whole call, as does the caller's context ending
+// while the nodes were being asked: the nodes still in flight then did not
+// fail, they were interrupted, and deciding on the rest would be deciding on
+// partial data.
+func probeNodes(
+	ctx context.Context,
+	client resourceClient,
+	allowedNodes []string,
+	memoryAdjustment, cpuAdjustment int64,
+	cpuEnabled bool,
+) ([]nodeInfo, []error, error) {
+	type probe struct {
+		info nodeInfo
+		err  error
+	}
+
+	results := make([]probe, len(allowedNodes))
+	var wg sync.WaitGroup
+	for i, nodeName := range allowedNodes {
+		wg.Go(func() {
+			info, err := probeNode(ctx, client, nodeName, memoryAdjustment, cpuAdjustment, cpuEnabled)
+			results[i] = probe{info: info, err: err}
+		})
+	}
+	wg.Wait()
+
+	if err := ctx.Err(); err != nil {
+		return nil, nil, err
+	}
+
+	nodes := make([]nodeInfo, 0, len(allowedNodes))
+	var unreachable, failed []error
+	for _, r := range results {
+		switch {
+		case r.err == nil:
+			nodes = append(nodes, r.info)
+		case isUnreachable(r.err):
+			unreachable = append(unreachable, r.err)
+		default:
+			failed = append(failed, r.err)
+		}
+	}
+	if len(failed) > 0 {
+		return nil, nil, errors.Join(failed...)
+	}
+
+	return nodes, unreachable, nil
+}
+
+// probeNode runs the memory query and, when CPU scheduling is on, the CPU
+// query against one node, each under its own nodeQueryTimeout. Errors carry
+// the node name whatever the client puts in them.
+func probeNode(
+	ctx context.Context,
+	client resourceClient,
+	nodeName string,
+	memoryAdjustment, cpuAdjustment int64,
+	cpuEnabled bool,
+) (nodeInfo, error) {
+	info := nodeInfo{Name: nodeName}
+
+	err := withQueryTimeout(ctx, func(ctx context.Context) error {
+		var err error
+		info.AvailableMemory, info.AllocatableMemory, err = client.GetReservableMemoryBytes(ctx, nodeName, memoryAdjustment)
+		return err
+	})
+	if err != nil {
+		return nodeInfo{}, fmt.Errorf("node %s: memory query: %w", nodeName, err)
+	}
+
+	if cpuEnabled {
+		err = withQueryTimeout(ctx, func(ctx context.Context) error {
+			var err error
+			info.AvailableCPUs, info.AllocatableCPUs, err = client.GetReservableCPUCores(ctx, nodeName, cpuAdjustment)
+			return err
+		})
+		if err != nil {
+			return nodeInfo{}, fmt.Errorf("node %s: CPU query: %w", nodeName, err)
+		}
+	}
+
+	return info, nil
+}
+
+func withQueryTimeout(ctx context.Context, query func(context.Context) error) error {
+	ctx, cancel := context.WithTimeout(ctx, nodeQueryTimeout)
+	defer cancel()
+	return query(ctx)
+}
+
+// isUnreachable reports whether a node's error means it could not be reached
+// in time -- our per-query timeout expired, or the connection itself failed --
+// as opposed to an answer, such as an unknown node name (Proxmox answers 500
+// "hostname lookup failed") or a permission error, that points at
+// misconfiguration and should fail placement loudly.
+//
+// A transport error that is really a misconfiguration (a bad CA, say) also
+// matches, but it hits the single API endpoint and so every node alike:
+// placement still fails, with "did not answer" for every node.
+func isUnreachable(err error) bool {
+	if errors.Is(err, context.DeadlineExceeded) {
+		return true
+	}
+	var netErr net.Error
+	return errors.As(err, &netErr)
 }
 
 // resourceScore returns the non-linear headroom score for a single resource.
